@@ -20,4 +20,4 @@ build-backend = "hatchling.build"
 packages = ["main.py"]
 
 [project.scripts]
-autobot-mcp = "main:mcp"
+autobot-mcp = "main:main"

@@ -8,7 +8,30 @@
       "Bash(start http://localhost:6274)",
       "Bash(netstat:*)",
       "Bash(taskkill:*)",
-      "Bash(start:*)"
+      "Bash(start:*)",
+      "Bash(where autobot-mcp)",
+      "Bash(timeout 2 uv run:*)",
+      "mcp__autobot-mcp__get_screen_info",
+      "mcp__autobot-mcp__get_screenshot",
+      "mcp__autobot-mcp__hello",
+      "mcp__autobot-mcp__get_packages",
+      "mcp__autobot-mcp__get_top_activity",
+      "mcp__autobot-mcp__get_uilayout",
+      "mcp__autobot-mcp__press_key",
+      "mcp__autobot-mcp__click",
+      "mcp__autobot-mcp__swipe",
+      "mcp__autobot-mcp__execute_adb_shell_command",
+      "mcp__autobot-mcp__start_app",
+      "mcp__autobot-mcp__input_text",
+      "mcp__autobot-mcp__get_device_info",
+      "mcp__autobot-mcp__get_screen_xml",
+      "mcp__autobot-mcp__turn_screen_on",
+      "mcp__autobot-mcp__clear_text",
+      "Bash(ls:*)",
+      "Bash(findstr:*)",
+      "Bash(set MCP_INSPECTOR_PORT=6275)",
+      "mcp__autobot-mcp__input_char",
+      "Bash(git add:*)"
     ]
   }
 }

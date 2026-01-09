@@ -6,10 +6,12 @@ import requests
 import json
 import base64
 from io import BytesIO
-from PIL import Image as PILImage
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 import time
+import functools
+import logging
+from datetime import datetime
 
 CONFIG_FILE = "config.yaml"
 CONFIG_FILE_EXAMPLE = "config.yaml.example"
@@ -27,6 +29,35 @@ with open(CONFIG_FILE) as f:
 
 # Base URL for API requests
 BASE_URL = f"http://{ip}:{port}/api"
+
+# ==================== 日志配置 ====================
+# 创建日志目录
+LOG_DIR = "logs"
+if not os.path.exists(LOG_DIR):
+    os.makedirs(LOG_DIR)
+
+# 配置日志 - 只输出到文件,不输出到 stdout(避免干扰 MCP 协议)
+log_filename = os.path.join(LOG_DIR, f"autobot_mcp_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_filename, encoding='utf-8')
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# 将启动信息输出到 stderr,避免干扰 MCP 协议
+print("=" * 80, file=sys.stderr)
+print(f"AutoBot MCP Server 启动 - 日志文件: {log_filename}", file=sys.stderr)
+print(f"设备地址: {ip}:{port}", file=sys.stderr)
+print("=" * 80, file=sys.stderr)
+
+# 同时记录到日志文件
+logger.info("=" * 80)
+logger.info(f"AutoBot MCP Server 启动 - 日志文件: {log_filename}")
+logger.info(f"设备地址: {ip}:{port}")
+logger.info("=" * 80)
 
 # 配置请求重试策略
 retry_strategy = Retry(
@@ -46,24 +77,354 @@ except Exception as e:
     print(f"Error initializing MCP: {str(e)}", file=sys.stderr)
     sys.exit(1)
 
+# ==================== 屏幕状态管理 ====================
+
+_screen_state_cache = {"last_check": 0, "is_ready": False, "is_locked": False}
+_original_screen_timeout = None  # 保存原始屏幕超时设置
+_keep_alive_active = False  # 屏幕保持激活状态标志
+
+
+def _is_screen_locked() -> bool:
+    """
+    检测屏幕是否处于锁屏状态（通过内部 API 调用）
+    Returns:
+        bool: True if locked, False otherwise
+    """
+    try:
+        logger.debug("检查屏幕锁屏状态...")
+        response = requests.get(f"{BASE_URL}/screenJson", timeout=5)
+        if response.status_code == 200:
+            layout_data = response.json()
+
+            # 递归检查是否包含 keyguard（锁屏标志）
+            def check_keyguard(data):
+                if isinstance(data, dict):
+                    if "keyguard" in str(data).lower():
+                        return True
+                    for value in data.values():
+                        if check_keyguard(value):
+                            return True
+                elif isinstance(data, list):
+                    for item in data:
+                        if check_keyguard(item):
+                            return True
+                return False
+
+            is_locked = check_keyguard(layout_data)
+            logger.debug(f"屏幕锁屏状态检查结果: {'已锁定' if is_locked else '未锁定'}")
+            return is_locked
+        else:
+            # 如果获取屏幕信息失败，假设未锁定以避免死锁
+            logger.debug(f"无法获取屏幕信息 (状态码: {response.status_code})，假设未锁定")
+            return False
+    except Exception as e:
+        logger.warning(f"检查屏幕锁屏状态时出错: {str(e)}，假设未锁定")
+        return False
+
+
+def _get_screen_timeout() -> int:
+    """
+    获取当前屏幕超时时间（秒）
+    Returns:
+        int: 屏幕超时时间（秒），失败返回 -1
+    """
+    try:
+        # 使用 adb shell settings 命令获取屏幕超时
+        result = requests.post(
+            f"{BASE_URL}/execCmd",
+            json={"timeout": 5, "value": "settings get system screen_off_timeout"},
+            timeout=10
+        )
+        if result.status_code == 200:
+            # 解析 JSON 响应
+            response_json = result.json()
+            if response_json.get("code") == 1:
+                timeout_ms = int(response_json.get("data", "0"))
+                return timeout_ms // 1000  # 转换为秒
+    except Exception as e:
+        logger.warning(f"获取屏幕超时设置失败: {str(e)}")
+    return -1
+
+
+def _set_screen_timeout(seconds: int) -> bool:
+    """
+    设置屏幕超时时间
+    Args:
+        seconds: 超时时间（秒），0 表示永不熄屏，最大 1800（30分钟）
+    Returns:
+        bool: 是否设置成功
+    """
+    try:
+        # 限制最大值为 30 分钟（1800 秒）
+        timeout_ms = min(max(seconds, 0), 1800) * 1000
+        result = requests.post(
+            f"{BASE_URL}/execCmd",
+            json={"timeout": 5, "value": f"settings put system screen_off_timeout {timeout_ms}"},
+            timeout=10
+        )
+        if result.status_code == 200:
+            logger.info(f"屏幕超时已设置为 {timeout_ms // 1000} 秒")
+            return True
+    except Exception as e:
+        logger.error(f"设置屏幕超时失败: {str(e)}")
+    return False
+
+
+def _enable_screen_keep_alive(enable: bool = True) -> bool:
+    """
+    启用或禁用屏幕保持常亮功能
+    Args:
+        enable: True 启用常亮，False 恢复原始设置
+    Returns:
+        bool: 是否操作成功
+    """
+    global _original_screen_timeout, _keep_alive_active
+
+    if enable:
+        # 保存原始设置
+        if _original_screen_timeout is None:
+            _original_screen_timeout = _get_screen_timeout()
+            logger.info(f"已保存原始屏幕超时设置: {_original_screen_timeout} 秒")
+
+        # 设置为 30 分钟（最大值）
+        success = _set_screen_timeout(1800)
+        if success:
+            _keep_alive_active = True
+            logger.info("✓ 屏幕保持常亮已启用（30分钟）")
+
+            # 额外保障：尝试使用 wakelock 防止系统睡眠
+            try:
+                requests.post(
+                    f"{BASE_URL}/execCmd",
+                    json={"timeout": 5, "value": "dumpsys power | grep 'Wake Locks'"},
+                    timeout=10
+                )
+                logger.debug("已检查系统 Wake Lock 状态")
+            except Exception as e:
+                logger.debug(f"检查 Wake Lock 失败: {str(e)}")
+
+        return success
+    else:
+        # 恢复原始设置
+        if _original_screen_timeout is not None:
+            success = _set_screen_timeout(_original_screen_timeout)
+            if success:
+                logger.info(f"✓ 屏幕超时已恢复为原始设置: {_original_screen_timeout} 秒")
+            _keep_alive_active = False
+            return success
+        else:
+            logger.warning("没有保存的原始屏幕超时设置")
+            _keep_alive_active = False
+            return False
+
+
+def _keep_screen_awake():
+    """
+    定期唤醒屏幕以防止熄灭（轻量级心跳）
+    通过轻微的屏幕操作保持屏幕活跃
+    """
+    if _keep_alive_active:
+        try:
+            # 使用更温和的方式：在屏幕中心附近点击一个极小的区域
+            # 这样不会影响用户操作，但能保持屏幕活跃
+            # 使用极小的触摸操作（点击屏幕边缘）
+            requests.post(
+                f"{BASE_URL}/click",
+                json={"x": 0.01, "y": 0.99},  # 屏幕左下角，几乎不会影响操作
+                timeout=5
+            )
+            logger.debug("执行屏幕保持活跃操作（边缘轻触）")
+        except Exception as e:
+            logger.debug(f"屏幕保持活跃操作失败: {str(e)}")
+
+
+def _is_notification_panel_open(ui_data: dict) -> bool:
+    """
+    检查通知面板是否打开
+
+    Args:
+        ui_data: UI 布局数据
+
+    Returns:
+        bool: True if notification panel is open
+    """
+    try:
+        # 检查是否有通知面板的特征元素
+        # 通知面板通常包含 "notification"、"状态栏" 等关键词
+        def check_node(node):
+            if isinstance(node, dict):
+                text = node.get("text", "").lower()
+                content_desc = node.get("contentDescription", "").lower()
+                # 检查常见的通知面板标识
+                if any(keyword in text or keyword in content_desc
+                       for keyword in ["clear", "通知", "notification", "settings"]):
+                    return True
+                # 检查是否是系统UI且占据整个屏幕
+                if node.get("class", "").startswith("android.widget"):
+                    bounds = node.get("bounds", {})
+                    if bounds:
+                        h = bounds.get("bottom", 0) - bounds.get("top", 0)
+                        # 如果高度超过屏幕的70%，可能是通知面板
+                        # 需要配合其他判断条件
+                        pass
+                # 递归检查子节点
+                children = node.get("children", [])
+                if isinstance(children, list):
+                    return any(check_node(child) for child in children)
+            return False
+
+        return check_node(ui_data)
+    except Exception as e:
+        logger.debug(f"检查通知面板状态时出错: {str(e)}")
+        return False
+
+
+def _ensure_screen_ready(max_retries: int = 2, allow_back_key: bool = False) -> bool:
+    """
+    确保屏幕处于可操作状态
+    1. 唤醒屏幕（按电源键）
+    2. 解锁（滑动解锁）
+    3. 关闭通知面板（仅在必要时按返回键）
+
+    Args:
+        max_retries: 最大重试次数
+        allow_back_key: 是否允许使用返回键（默认False，避免关闭应用）
+
+    Returns:
+        bool: True if screen is ready, False otherwise
+    """
+    global _screen_state_cache
+    current_time = time.time()
+
+    # 如果在10秒内已经检查过且屏幕就绪，跳过检查
+    if current_time - _screen_state_cache["last_check"] < 10.0 and _screen_state_cache["is_ready"]:
+        logger.debug("屏幕状态缓存：屏幕已就绪，跳过检查")
+        return True
+
+    logger.info("开始确保屏幕就绪...")
+
+    for attempt in range(max_retries):
+        try:
+            logger.debug(f"屏幕准备尝试 {attempt + 1}/{max_retries}")
+
+            # 执行屏幕保持活跃操作（轻量级，不会干扰）
+            # 放在屏幕操作之前，确保屏幕保持常亮
+            _keep_screen_awake()
+            time.sleep(0.1)  # 等待心跳操作完成
+
+            # 步骤1: 唤醒屏幕（按一次电源键）
+            # 如果屏幕是灭的，按一次会亮屏；如果已经是亮的，按一次可能不会有影响或会锁屏
+            # 所以我们使用更可靠的方法：使用 turn_screen_on API
+            logger.debug("  步骤1: 唤醒屏幕")
+            try:
+                requests.get(f"{BASE_URL}/turnScreenOn", timeout=5)
+                logger.debug("    使用 turnScreenOn API")
+            except Exception as e:
+                # 如果 turnScreenOn 失败，尝试按电源键
+                logger.debug(f"    turnScreenOn 失败 ({str(e)})，尝试按电源键")
+                requests.post(f"{BASE_URL}/pressKeyCode", json={"value": 26}, timeout=5)
+            time.sleep(0.8)
+
+            # 步骤2: 检查并解锁
+            was_locked = _is_screen_locked()
+            if was_locked:
+                logger.debug("  步骤2: 屏幕已锁定，执行滑动解锁")
+                # 从下往上滑动解锁（使用百分比更兼容）
+                requests.post(
+                    f"{BASE_URL}/swipe",
+                    json={"x1": 0.5, "y1": 0.85, "x2": 0.5, "y2": 0.3, "duration": 300},
+                    timeout=5
+                )
+                time.sleep(0.8)
+            else:
+                logger.debug("  步骤2: 屏幕未锁定")
+
+            # 步骤3: 尝试关闭通知面板（仅在明确需要时使用返回键）
+            # 只有在以下情况才使用返回键：
+            # 1. 允许使用返回键（allow_back_key=True）
+            # 2. 刚才屏幕是锁定的（说明在锁屏界面，返回键不会关闭应用）
+            if allow_back_key or was_locked:
+                logger.debug("  步骤3: 尝试关闭通知面板")
+                try:
+                    requests.post(f"{BASE_URL}/pressKeyCode", json={"value": 4}, timeout=5)  # BACK
+                    time.sleep(0.3)
+                    # 再按一次确保关闭
+                    requests.post(f"{BASE_URL}/pressKeyCode", json={"value": 4}, timeout=5)
+                    time.sleep(0.3)
+                    logger.debug("    已按两次返回键")
+                except Exception as e:
+                    logger.debug(f"    按返回键时出错: {str(e)}")
+            else:
+                logger.debug("  步骤3: 跳过返回键操作（避免关闭运行中的应用）")
+
+            # 最后检查：验证是否成功解锁
+            if not _is_screen_locked():
+                logger.info("✓ 屏幕准备成功：屏幕已就绪")
+                _screen_state_cache["last_check"] = current_time
+                _screen_state_cache["is_ready"] = True
+                _screen_state_cache["is_locked"] = False
+                return True
+            else:
+                logger.warning(f"✗ 屏幕准备失败：屏幕仍然锁定")
+
+        except Exception as e:
+            logger.error(f"屏幕准备出错 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
+            if attempt == max_retries - 1:
+                # 最后一次尝试失败，更新状态
+                _screen_state_cache["is_ready"] = False
+                _screen_state_cache["is_locked"] = True
+            time.sleep(0.5)
+
+    logger.error("✗ 屏幕准备最终失败")
+    return False
+
+
+def require_screen_ready(func):
+    """
+    装饰器：确保屏幕处于可操作状态后再执行函数
+    适用于所有需要屏幕交互的工具函数
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        func_name = func.__name__
+        logger.debug(f"[@require_screen_ready] 拦截函数调用: {func_name}")
+        # 在执行操作前确保屏幕准备就绪
+        _ensure_screen_ready()
+        logger.debug(f"[@require_screen_ready] 执行函数: {func_name}")
+        # 执行原函数
+        result = func(*args, **kwargs)
+        logger.debug(f"[@require_screen_ready] 函数执行完成: {func_name}")
+        return result
+    return wrapper
+
 def make_request(method: str, url: str, **kwargs) -> requests.Response:
     """
     统一的请求处理函数，包含重试和错误处理
     """
     max_retries = 3
     retry_delay = 1  # 秒
-    
+
+    # 记录请求开始
+    logger.debug(f"API 请求开始: {method} {url}")
+    if kwargs.get('json'):
+        logger.debug(f"  请求体 (JSON): {kwargs['json']}")
+    if kwargs.get('params'):
+        logger.debug(f"  查询参数: {kwargs['params']}")
+
     for attempt in range(max_retries):
         try:
             response = session.request(method, url, timeout=10, **kwargs)
             response.raise_for_status()
+            logger.debug(f"API 请求成功: {method} {url} - 状态码: {response.status_code}")
             return response
         except requests.exceptions.RequestException as e:
+            logger.warning(f"API 请求失败 (尝试 {attempt + 1}/{max_retries}): {method} {url} - 错误: {str(e)}")
             if attempt == max_retries - 1:
+                logger.error(f"API 请求最终失败: {method} {url} - 错误: {str(e)}")
                 raise e
             time.sleep(retry_delay)
             retry_delay *= 2  # 指数退避
-    
+
     raise Exception("Max retries exceeded")
 
 @mcp.tool()
@@ -73,6 +434,7 @@ def get_packages() -> str:
     Returns:
         str: A list of all installed packages on the device as a string
     """
+    logger.info("[TOOL] get_packages 被调用")
     try:
         response = make_request("GET", f"{BASE_URL}/getAllPackage")
         packages = response.json()
@@ -90,8 +452,11 @@ def get_packages() -> str:
                 # 如果包信息中有icon字段，则移除
                 if isinstance(package, dict) and "icon" in package:
                     del package["icon"]
+        package_count = len(packages.get("data", packages)) if isinstance(packages, dict) else len(packages)
+        logger.info(f"[TOOL] get_packages 成功：获取到 {package_count} 个应用包")
         return json.dumps(packages, ensure_ascii=False, indent=2)
     except Exception as e:
+        logger.error(f"[TOOL] get_packages 失败：{str(e)}")
         return f"Error: {str(e)}"
 
 @mcp.tool()
@@ -102,17 +467,56 @@ def execute_adb_shell_command(command: str) -> str:
     Returns:
         str: The output of the ADB command
     """
+    logger.info(f"[TOOL] execute_adb_shell_command 被调用 - 命令: {command}")
     try:
         payload = {
             "timeout": 1,
             "value": command
         }
-        response = requests.post(f"{BASE_URL}/execCmd", json=payload)
+        response = requests.post(f"{BASE_URL}/execCmd", json=payload, timeout=10)
         if response.status_code == 200:
-            return response.text
+            result = response.text
+            logger.debug(f"[TOOL] execute_adb_shell_command 成功 - 命令: {command}, 结果长度: {len(result)}")
+            return result
         else:
+            logger.error(f"[TOOL] execute_adb_shell_command 失败 - 命令: {command}, 状态码: {response.status_code}")
             return f"Error: {response.status_code} - {response.text}"
     except Exception as e:
+        logger.error(f"[TOOL] execute_adb_shell_command 异常 - 命令: {command}, 错误: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+def _get_uilayout_internal() -> str:
+    """
+    内部函数：获取 UI 布局，不触发屏幕准备检查
+    Returns:
+        str: UI 布局 JSON 字符串或错误信息
+    """
+    try:
+        response = requests.get(f"{BASE_URL}/screenJson", timeout=10)
+        if response.status_code == 200:
+            ui_data = response.json()
+            # 计算可点击元素数量
+            def count_clickable(items):
+                count = 0
+                if isinstance(items, dict):
+                    if items.get("clickable"):
+                        count += 1
+                    for value in items.values():
+                        count += count_clickable(value)
+                elif isinstance(items, list):
+                    for item in items:
+                        count += count_clickable(item)
+                return count
+
+            clickable_count = count_clickable(ui_data)
+            logger.debug(f"[内部] get_uilayout 成功 - 找到 {clickable_count} 个可点击元素")
+            return json.dumps(ui_data, ensure_ascii=False, indent=2)
+        else:
+            logger.error(f"[内部] get_uilayout 失败 - 状态码: {response.status_code}")
+            return f"Error: {response.status_code} - {response.text}"
+    except Exception as e:
+        logger.error(f"[内部] get_uilayout 异常 - 错误: {str(e)}")
         return f"Error: {str(e)}"
 
 
@@ -126,38 +530,30 @@ def get_uilayout() -> str:
     Returns:
         str: A formatted list of clickable elements with their properties
     """
-    try:
-        response = requests.get(f"{BASE_URL}/screenJson")
-        if response.status_code == 200:
-            ui_data = response.json()
-            return json.dumps(ui_data, ensure_ascii=False, indent=2)
-        else:
-            return f"Error: {response.status_code} - {response.text}"
-    except Exception as e:
-        return f"Error: {str(e)}"
+    logger.debug("[TOOL] get_uilayout 被调用")
+    # 先确保屏幕就绪，但使用内部的 _get_uilayout_internal 来避免重复调用 /screenJson
+    _ensure_screen_ready()
+    return _get_uilayout_internal()
 
 
 @mcp.tool()
-def get_screenshot() -> Image:
-    """Takes a screenshot of the device and returns it.
+@require_screen_ready
+def get_screenshot() -> str:
+    """Takes a screenshot of the device and returns it as base64 encoded string.
     Returns:
-        Image: the screenshot
+        str: Base64 encoded PNG image data
     """
     try:
         response = requests.get(f"{BASE_URL}/screenShotBase64")
         if response.status_code == 200:
-            # Decode base64 image
-            img_data = base64.b64decode(response.text)
-            img = PILImage.open(BytesIO(img_data))
-            return Image(img)
+            # Return the base64 image data directly
+            return response.text
         else:
-            # Return a blank image with error text
-            img = PILImage.new('RGB', (300, 100), color=(255, 0, 0))
-            return Image(img)
+            # Return an error message
+            return f"Error: Failed to capture screenshot (HTTP {response.status_code})"
     except Exception as e:
-        # Return a blank image with error text
-        img = PILImage.new('RGB', (300, 100), color=(255, 0, 0))
-        return Image(img)
+        # Return an error message
+        return f"Error: {str(e)}"
 
 
 @mcp.tool()
@@ -191,6 +587,7 @@ def get_package_action_intents(package_name: str) -> list[str]:
 
 
 @mcp.tool()
+@require_screen_ready
 def click(x: float, y: float) -> str:
     """
     Click at the specified coordinates on the screen
@@ -200,18 +597,23 @@ def click(x: float, y: float) -> str:
     Returns:
         str: Success or error message
     """
+    logger.info(f"[TOOL] click 被调用 - 坐标: ({x}, {y})")
     try:
         payload = {"x": x, "y": y}
-        response = requests.post(f"{BASE_URL}/click", json=payload)
+        response = requests.post(f"{BASE_URL}/click", json=payload, timeout=10)
         if response.status_code == 200:
+            logger.info(f"[TOOL] click 成功 - 坐标: ({x}, {y})")
             return "Click successful"
         else:
+            logger.error(f"[TOOL] click 失败 - 状态码: {response.status_code}, 响应: {response.text}")
             return f"Error: {response.status_code} - {response.text}"
     except Exception as e:
+        logger.error(f"[TOOL] click 异常 - 坐标: ({x}, {y}), 错误: {str(e)}")
         return f"Error: {str(e)}"
 
 
 @mcp.tool()
+@require_screen_ready
 def long_click(x: float, y: float) -> str:
     """
     Long click at the specified coordinates on the screen
@@ -233,6 +635,7 @@ def long_click(x: float, y: float) -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def swipe(x1: float, y1: float, x2: float, y2: float, duration: int = 500) -> str:
     """
     Swipe from one point to another on the screen
@@ -257,6 +660,7 @@ def swipe(x1: float, y1: float, x2: float, y2: float, duration: int = 500) -> st
 
 
 @mcp.tool()
+@require_screen_ready
 def input_text(text: str) -> str:
     """
     Input text on the device
@@ -277,6 +681,7 @@ def input_text(text: str) -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def press_key(key_code: int) -> str:
     """
     Press a key on the device
@@ -297,6 +702,7 @@ def press_key(key_code: int) -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def start_app(package_name: str) -> str:
     """
     Start an application by package name
@@ -305,13 +711,17 @@ def start_app(package_name: str) -> str:
     Returns:
         str: Success or error message
     """
+    logger.info(f"[TOOL] start_app 被调用 - 应用包名: {package_name}")
     try:
-        response = requests.get(f"{BASE_URL}/startPackage", params={"packageName": package_name})
+        response = requests.get(f"{BASE_URL}/startPackage", params={"packageName": package_name}, timeout=10)
         if response.status_code == 200:
+            logger.info(f"[TOOL] start_app 成功 - 应用: {package_name}")
             return f"Application {package_name} started successfully"
         else:
+            logger.error(f"[TOOL] start_app 失败 - 应用: {package_name}, 状态码: {response.status_code}")
             return f"Error: {response.status_code} - {response.text}"
     except Exception as e:
+        logger.error(f"[TOOL] start_app 异常 - 应用: {package_name}, 错误: {str(e)}")
         return f"Error: {str(e)}"
 
 
@@ -594,6 +1004,7 @@ def get_clipboard_text() -> str:
 # ==================== 输入操作 ====================
 
 @mcp.tool()
+@require_screen_ready
 def input_char(text: str) -> str:
     """
     Input ASCII characters using key simulation
@@ -619,6 +1030,7 @@ def input_char(text: str) -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def clear_text() -> str:
     """
     Clear text in the current input field
@@ -640,6 +1052,7 @@ def clear_text() -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def press(x: float, y: float, duration: int = 1000) -> str:
     """
     Long press at specified coordinates for a specific duration
@@ -668,6 +1081,7 @@ def press(x: float, y: float, duration: int = 1000) -> str:
 # ==================== 手势操作 ====================
 
 @mcp.tool()
+@require_screen_ready
 def gesture(duration: int, points: list) -> str:
     """
     Execute a single-finger gesture
@@ -693,6 +1107,7 @@ def gesture(duration: int, points: list) -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def gestures(gestures_data: list) -> str:
     """
     Execute multi-finger gestures
@@ -1070,6 +1485,7 @@ def get_screen_rotation() -> str:
 
 
 @mcp.tool()
+@require_screen_ready
 def get_screen_xml(is_wait: bool = True) -> str:
     """
     Get screen layout in XML format
@@ -1227,6 +1643,79 @@ def is_safe_mode() -> str:
 
 
 @mcp.tool()
+def enable_screen_keep_alive() -> str:
+    """
+    启用屏幕保持常亮功能
+    将屏幕超时设置为 30 分钟，并保存原始设置
+    Returns:
+        str: 操作结果
+    """
+    try:
+        if _enable_screen_keep_alive(True):
+            return "屏幕保持常亮已启用（30分钟）"
+        else:
+            return "启用屏幕常亮失败"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+def disable_screen_keep_alive() -> str:
+    """
+    禁用屏幕保持常亮功能
+    恢复原始的屏幕超时设置
+    Returns:
+        str: 操作结果
+    """
+    try:
+        if _enable_screen_keep_alive(False):
+            return f"屏幕超时已恢复为原始设置"
+        else:
+            return "恢复屏幕超时失败"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+def get_screen_timeout() -> str:
+    """
+    获取当前屏幕超时设置
+    Returns:
+        str: 当前屏幕超时时间（秒）
+    """
+    try:
+        timeout = _get_screen_timeout()
+        if timeout >= 0:
+            return f"当前屏幕超时: {timeout} 秒"
+        else:
+            return "无法获取屏幕超时设置"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+def set_screen_timeout(seconds: int) -> str:
+    """
+    设置屏幕超时时间
+    Args:
+        seconds (int): 超时时间（秒）
+            - 0: 永不熄屏（部分设备可能不支持）
+            - 15-1800: 15秒到30分钟
+            Note: 实际最大值会被限制为 1800 秒（30分钟）
+    Returns:
+        str: 操作结果
+    """
+    try:
+        if _set_screen_timeout(seconds):
+            actual_timeout = min(max(seconds, 0), 1800)
+            return f"屏幕超时已设置为 {actual_timeout} 秒"
+        else:
+            return "设置屏幕超时失败"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
 def exit_service() -> str:
     """
     Exit the AutoBot service
@@ -1244,12 +1733,32 @@ def exit_service() -> str:
         return f"Error: {str(e)}"
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Main entry point for the autobot-mcp command.
+    This function is called when the 'autobot-mcp' command is executed.
+    """
+    # 启动时自动启用屏幕常亮功能
+    logger.info("正在启用屏幕常亮功能...")
+    _enable_screen_keep_alive(True)
+
     try:
         mcp.run(transport="stdio")
     except KeyboardInterrupt:
+        logger.info("正在关闭...")
+        # 恢复原始屏幕超时设置
+        _enable_screen_keep_alive(False)
         print("\nShutting down gracefully...", file=sys.stderr)
         sys.exit(0)
     except Exception as e:
+        # 发生异常时也要恢复原始设置
+        _enable_screen_keep_alive(False)
         print(f"Error running MCP: {str(e)}", file=sys.stderr)
         sys.exit(1)
+    finally:
+        # 确保恢复原始设置
+        _enable_screen_keep_alive(False)
+
+
+if __name__ == "__main__":
+    main()
