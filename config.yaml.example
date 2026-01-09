@@ -1,0 +1,11 @@
+# AutoBot MCP 配置文件示例
+# 复制此文件为 config.yaml 并修改为你的设备配置
+
+device:
+  # AutoBot 服务运行的设备 IP 地址
+  # 确保你的电脑和 Android 设备在同一网络
+  ip: "172.22.34.73"
+
+  # AutoBot HTTP 服务端口
+  # 默认为 18080，根据你的 AutoBot 设置修改
+  port: 18080

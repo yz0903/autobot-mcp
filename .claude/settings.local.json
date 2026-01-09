@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "Bash(uv:*)",
+      "Bash(npx:*)",
+      "Bash(start http://localhost:6274/?MCP_PROXY_AUTH_TOKEN=f0a13a75772cea1f0f63920ba0767591cd6f0e3b7b2cf243e4c89f427845587a)",
+      "Bash(start http://localhost:6274)",
+      "Bash(netstat:*)",
+      "Bash(taskkill:*)",
+      "Bash(start:*)"
+    ]
+  }
+}
