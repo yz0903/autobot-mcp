@@ -31,7 +31,14 @@
       "Bash(findstr:*)",
       "Bash(set MCP_INSPECTOR_PORT=6275)",
       "mcp__autobot-mcp__input_char",
-      "Bash(git add:*)"
+      "Bash(git add:*)",
+      "Bash(git commit -m \"$\\(cat <<''EOF''\nfeat: 增强 AutoBot MCP 功能和文档完整性\n\n主要改进:\n- 添加屏幕状态智能管理和自动解锁功能\n- 实现屏幕常亮保持机制,防止操作中断\n- 完善日志系统,所有操作记录到日志文件\n- 扩展 MCP 工具至 60+ 个函数\n- 更新 CLAUDE.md 和 README.md,添加完整使用文档\n- 新增 USAGE.md、失败分析和优化检查清单文档\n\n技术优化:\n- 使用装饰器模式统一屏幕状态检查\n- 优化 API 请求重试策略和错误处理\n- 添加屏幕锁屏检测和通知面板检测\n- 实现百分比坐标和绝对坐标双支持\n- 改进日志输出,避免干扰 MCP 协议通信\n\n文档完善:\n- 补充 60+ 个工具函数的完整分类和说明\n- 添加坐标系统、屏幕旋转值等技术细节\n- 新增快速开始指南和使用示例\n- 提供故障排除和最佳实践建议\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF\n\\)\")",
+      "Bash(if [ ! -f .gitignore ])",
+      "Bash(then echo \"logs/\")",
+      "Bash(else grep -q \"^logs/$\" .gitignore)",
+      "Bash(fi)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)"
     ]
   }
 }
